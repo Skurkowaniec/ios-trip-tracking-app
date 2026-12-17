@@ -84,10 +84,25 @@ function dailyReport() {
   sendReport_(reportDay, true);
 }
 
-/** Run from the editor to email all trips (already emailed or not) as a test. */
+/**
+ * Run from the editor to check the setup. Emails every trip in the sheet
+ * (already emailed or not), or a short "setup works" email if there are none.
+ */
 function sendTestReport() {
-  const sent = sendReport_(null, false);
-  Logger.log(sent ? 'Test email sent.' : 'No trips in the sheet yet.');
+  const to = PropertiesService.getScriptProperties().getProperty('REPORT_EMAIL');
+  if (!to) {
+    Logger.log('No email address yet. In the app, open Settings, paste the Web app URL, tap Test connection, then Save. Then run this again.');
+    return;
+  }
+  if (sendReport_(null, false)) { Logger.log('Test email with all trips sent to ' + to); return; }
+  MailApp.sendEmail({
+    to: to,
+    subject: 'Trip Log: setup works',
+    body: 'Your Trip Log daily email is set up.\n\n'
+      + 'There are no trips in the sheet yet. From now on, each night just after midnight '
+      + 'you will get the previous day\'s trips as a CSV file. Days without trips send nothing.',
+  });
+  Logger.log('No trips yet, so a "setup works" email was sent to ' + to);
 }
 
 function sendReport_(reportDay, markEmailed) {

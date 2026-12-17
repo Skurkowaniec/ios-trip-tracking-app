@@ -46,7 +46,7 @@ Each night just after midnight (between about 00:00 and 00:30), the previous day
 - A trip that only reaches the sheet after its day's email has gone out is included in the next night's email.
 - Changing a trip's type or deleting it in the app updates the sheet too.
 - When you first turn it on, only today's trips are sent. Earlier trips stay on the phone, where you can still export them as a CSV.
-- To test the email immediately, run `sendTestReport` in the script editor. It emails every trip in the sheet.
+- To test the email immediately, run `sendTestReport` in the script editor. It emails every trip in the sheet, or a short "setup works" email if there are none yet. If nothing arrives, open **Executions** in the script editor to see the message it logged.
 - If you edit `Code.gs` later, use **Deploy → Manage deployments → Edit → Version: New version** so the app's URL stays the same.
 
 ## Updating
