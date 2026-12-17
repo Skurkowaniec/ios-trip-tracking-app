@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#0b0d12">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Trip Log">
+  <title>Trip Log</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<!-- ============ REGISTER ============ -->
+<section class="screen" id="screen-register" hidden>
+  <div class="onb">
+    <div class="steps"><span class="on"></span><span></span><span></span></div>
+    <div class="onb-hero">
+      <div class="logo"><img src="icons/icon-192.png" alt=""></div>
+      <h1>Register</h1>
+      <p class="muted">Your details stay on this phone. The email is shown in exported trip logs.</p>
+    </div>
+    <div class="install-hint" id="install-hint" hidden>
+      <strong>Install first</strong>
+      <span>In Safari tap <b>Share</b> → <b>Add to Home Screen</b>, then open Trip Log from your Home Screen. Data entered here in Safari stays in Safari.</span>
+    </div>
+    <form id="form-register" class="form" autocomplete="on">
+      <label class="field">
+        <span>Name</span>
+        <input name="name" type="text" autocomplete="name" placeholder="Jane Smith" required>
+      </label>
+      <label class="field">
+        <span>Email</span>
+        <input name="email" type="email" autocomplete="email" inputmode="email" placeholder="jane@example.com" required>
+      </label>
+      <button class="btn-primary" type="submit">Continue</button>
+    </form>
+  </div>
+</section>
+
+<!-- ============ CONFIRM ============ -->
+<section class="screen" id="screen-confirm" hidden>
+  <div class="onb">
+    <div class="steps"><span class="done"></span><span class="on"></span><span></span></div>
+    <div class="onb-hero">
+      <h1>Confirm</h1>
+      <p class="muted">Trip Log needs these to record your trips.</p>
+    </div>
+    <div class="perm-list">
+      <div class="perm" id="perm-gps">
+        <div class="perm-icon">📍</div>
+        <div class="perm-text">
+          <strong>GPS location</strong>
+          <span>Measures distance and finds the nearest town at start and end.</span>
+        </div>
+        <button class="btn-chip" type="button" data-action="allow-gps">Allow</button>
+      </div>
+      <div class="perm" id="perm-wake">
+        <div class="perm-icon">🔆</div>
+        <div class="perm-text">
+          <strong>Keep screen on</strong>
+          <span>The phone stays unlocked while the app is open, so GPS keeps running.</span>
+        </div>
+        <button class="btn-chip" type="button" data-action="allow-wake">Test</button>
+      </div>
+      <div class="perm" id="perm-storage">
+        <div class="perm-icon">💾</div>
+        <div class="perm-text">
+          <strong>Persistent storage</strong>
+          <span>Keeps your trip log on this phone.</span>
+        </div>
+        <button class="btn-chip" type="button" data-action="allow-storage">Allow</button>
+      </div>
+    </div>
+    <p class="note" id="wake-fallback" hidden>This iOS version can't hold the screen on for web apps. Set <b>Settings → Display &amp; Brightness → Auto-Lock → Never</b> while driving, or update iOS.</p>
+    <button class="btn-primary" type="button" data-action="confirm-next" id="btn-confirm-next" disabled>Continue</button>
+  </div>
+</section>
+
+<!-- ============ SETUP ============ -->
+<section class="screen" id="screen-setup" hidden>
+  <div class="onb">
+    <div class="steps"><span class="done"></span><span class="done"></span><span class="on"></span></div>
+    <div class="onb-hero">
+      <h1>Setup</h1>
+      <p class="muted">The odometer reading moves forward with every recorded trip.</p>
+    </div>
+    <form id="form-setup" class="form">
+      <div class="field">
+        <span>Units</span>
+        <div class="segmented" role="radiogroup">
+          <label><input type="radio" name="units" value="km" checked><span>Kilometers</span></label>
+          <label><input type="radio" name="units" value="mi"><span>Miles</span></label>
+        </div>
+      </div>
+      <label class="field">
+        <span>Current odometer</span>
+        <div class="input-unit">
+          <input name="odometer" type="number" inputmode="decimal" min="0" step="0.1" placeholder="e.g. 48250" required>
+          <em class="unit-label">km</em>
+        </div>
+      </label>
+      <button class="btn-primary" type="submit">Start using Trip Log</button>
+    </form>
+  </div>
+</section>
+
+<!-- ============ MAIN ============ -->
+<section class="screen" id="screen-main" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <span class="title">Trip Log</span>
+      <span class="status-row">
+        <span class="pill" id="gps-pill"><i></i><b>GPS</b></span>
+        <span class="pill" id="wake-pill"><i></i><b>Screen on</b></span>
+      </span>
+    </div>
+    <div class="top-actions">
+      <button class="icon-btn" data-action="open-history" aria-label="Trip history">
+        <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      </button>
+      <button class="icon-btn" data-action="open-settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="halves">
+    <article class="trip-card business" data-type="business">
+      <div class="card-head">
+        <div class="card-title"><span class="card-icon">💼</span>Business</div>
+        <span class="card-state">Ready</span>
+      </div>
+      <div class="card-live">
+        <div class="big-distance"><span class="num">0.0</span><span class="u">km</span></div>
+        <div class="live-meta">
+          <span class="timer">00:00:00</span>
+          <span class="from"></span>
+        </div>
+      </div>
+      <div class="card-idle">
+        <span class="idle-line"></span>
+      </div>
+      <div class="card-buttons">
+        <button class="btn-start" data-action="start" data-type="business">
+          <svg viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></svg>Start
+        </button>
+        <button class="btn-stop" data-action="stop" data-type="business">
+          <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>Stop
+        </button>
+      </div>
+    </article>
+
+    <article class="trip-card private" data-type="private">
+      <div class="card-head">
+        <div class="card-title"><span class="card-icon">🏠</span>Private</div>
+        <span class="card-state">Ready</span>
+      </div>
+      <div class="card-live">
+        <div class="big-distance"><span class="num">0.0</span><span class="u">km</span></div>
+        <div class="live-meta">
+          <span class="timer">00:00:00</span>
+          <span class="from"></span>
+        </div>
+      </div>
+      <div class="card-idle">
+        <span class="idle-line"></span>
+      </div>
+      <div class="card-buttons">
+        <button class="btn-start" data-action="start" data-type="private">
+          <svg viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></svg>Start
+        </button>
+        <button class="btn-stop" data-action="stop" data-type="private">
+          <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>Stop
+        </button>
+      </div>
+    </article>
+  </div>
+
+  <footer class="odo-bar">
+    <span>Odometer</span>
+    <strong id="odo-value">—</strong>
+  </footer>
+</section>
+
+<!-- ============ HISTORY ============ -->
+<section class="screen" id="screen-history" hidden>
+  <header class="subbar">
+    <button class="back-btn" data-action="back">
+      <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back
+    </button>
+    <h2>Trips</h2>
+    <span class="spacer"></span>
+  </header>
+  <div class="scroll">
+    <div class="filters">
+      <div class="segmented small" id="type-filter">
+        <label><input type="radio" name="tf" value="all" checked><span>All</span></label>
+        <label><input type="radio" name="tf" value="business"><span>Business</span></label>
+        <label><input type="radio" name="tf" value="private"><span>Private</span></label>
+      </div>
+      <div class="date-range">
+        <label><span>From</span><input type="date" id="f-from"></label>
+        <label><span>To</span><input type="date" id="f-to"></label>
+      </div>
+    </div>
+    <div class="totals" id="totals"></div>
+    <ul class="trip-list" id="trip-list"></ul>
+    <p class="empty" id="trip-empty" hidden>No trips yet. Tap Start on the main screen to record one.</p>
+  </div>
+  <div class="bottom-action">
+    <button class="btn-primary" data-action="export">
+      <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
+      Export CSV
+    </button>
+  </div>
+</section>
+
+<!-- ============ SETTINGS ============ -->
+<section class="screen" id="screen-settings" hidden>
+  <header class="subbar">
+    <button class="back-btn" data-action="back">
+      <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back
+    </button>
+    <h2>Settings</h2>
+    <span class="spacer"></span>
+  </header>
+  <div class="scroll">
+    <form id="form-settings" class="form">
+      <div class="group-label">Profile</div>
+      <label class="field"><span>Name</span><input name="name" type="text" required></label>
+      <label class="field"><span>Email</span><input name="email" type="email" inputmode="email" required></label>
+      <div class="group-label">Vehicle</div>
+      <div class="field">
+        <span>Units</span>
+        <div class="segmented" role="radiogroup">
+          <label><input type="radio" name="units" value="km"><span>Kilometers</span></label>
+          <label><input type="radio" name="units" value="mi"><span>Miles</span></label>
+        </div>
+      </div>
+      <label class="field">
+        <span>Odometer (correct it if it drifts)</span>
+        <div class="input-unit">
+          <input name="odometer" type="number" inputmode="decimal" min="0" step="0.1" required>
+          <em class="unit-label">km</em>
+        </div>
+      </label>
+      <button class="btn-primary" type="submit">Save</button>
+    </form>
+    <div class="danger-zone">
+      <button class="btn-ghost danger" data-action="reset">Erase all data</button>
+    </div>
+  </div>
+</section>
+
+<!-- ============ TRIP DETAIL SHEET ============ -->
+<div class="sheet-backdrop" id="sheet" hidden>
+  <div class="sheet">
+    <div class="grabber"></div>
+    <div id="sheet-body"></div>
+    <div class="sheet-actions">
+      <button class="btn-ghost" data-action="toggle-type">Change type</button>
+      <button class="btn-ghost danger" data-action="delete-trip">Delete</button>
+    </div>
+    <button class="btn-primary" data-action="close-sheet">Done</button>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>

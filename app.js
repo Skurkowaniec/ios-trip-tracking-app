@@ -1,0 +1,525 @@
+'use strict';
+
+/* =========================================================
+   Trip Log: business / private mileage tracker (PWA)
+   All data lives in localStorage on the phone.
+   ========================================================= */
+
+const STORE_KEY = 'triplog.v1';
+const KM_PER_MI = 1.609344;
+const MAX_ACCURACY_M = 50;     // ignore fixes worse than this
+const MAX_SPEED_MS = 70;       // ~250 km/h, anything faster is a GPS glitch
+const GAP_MS = 60 * 1000;      // no fix for this long = tracking gap
+
+/* ---------------- State ---------------- */
+
+const defaultState = () => ({
+  profile: null,               // { name, email }
+  permsDone: false,
+  setup: null,                 // { units: 'km'|'mi', odometerKm }
+  trips: [],
+  active: null,
+});
+
+let state = load();
+function load() {
+  try { return Object.assign(defaultState(), JSON.parse(localStorage.getItem(STORE_KEY)) || {}); }
+  catch { return defaultState(); }
+}
+function save() { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+
+/* ---------------- Helpers ---------------- */
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const units = () => (state.setup && state.setup.units) || 'km';
+const kmToUnit = km => units() === 'mi' ? km / KM_PER_MI : km;
+const unitToKm = v => units() === 'mi' ? v * KM_PER_MI : v;
+const fmtDist = (km, d = 1) => kmToUnit(km).toFixed(d);
+const fmtOdo = km => Math.round(kmToUnit(km)).toLocaleString() + ' ' + units();
+const pad = n => String(n).padStart(2, '0');
+const fmtDuration = ms => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`;
+};
+const localDate = t => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const localTime = t => { const d = new Date(t); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
+function haversineM(a, b) {
+  const R = 6371008.8, rad = x => x * Math.PI / 180;
+  const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+let toastTimer;
+function toast(msg, ms = 3200) {
+  const t = $('#toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+
+/* ---------------- Navigation ---------------- */
+
+let current = null;
+function show(name) {
+  $$('.screen').forEach(s => { s.hidden = s.id !== 'screen-' + name; });
+  current = name;
+  if (name === 'main') renderMain();
+  if (name === 'history') renderHistory();
+  if (name === 'settings') fillSettings();
+  if (name === 'confirm') refreshPerms();
+  if (name === 'register') {
+    $('#install-hint').hidden = isStandalone();
+    if (state.profile) { $('#form-register').name.value = state.profile.name; $('#form-register').email.value = state.profile.email; }
+  }
+}
+function route() {
+  if (!state.profile) return show('register');
+  if (!state.permsDone) return show('confirm');
+  if (!state.setup) return show('setup');
+  show('main');
+}
+const isStandalone = () => window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+
+/* ---------------- Keep screen awake ---------------- */
+
+let wakeLock = null;
+let wakeSupported = 'wakeLock' in navigator;
+async function keepAwake() {
+  if (!wakeSupported) { setWakePill(); return false; }
+  if (document.visibilityState !== 'visible') return false;
+  if (wakeLock && !wakeLock.released) return true;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', setWakePill);
+    setWakePill();
+    return true;
+  } catch (e) {
+    setWakePill();
+    return false;
+  }
+}
+function setWakePill() {
+  const p = $('#wake-pill');
+  const on = wakeLock && !wakeLock.released;
+  p.className = 'pill ' + (on ? 'ok' : wakeSupported ? 'warn' : 'bad');
+  p.querySelector('b').textContent = on ? 'Screen on' : wakeSupported ? 'Tap to keep on' : 'Auto-Lock: set Never';
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    keepAwake();
+    if (state.setup) startWatch();
+  }
+});
+// Safari may need a user gesture: retry on any touch.
+document.addEventListener('pointerdown', () => { if (state.setup) keepAwake(); }, { passive: true });
+
+/* ---------------- GPS ---------------- */
+
+let watchId = null;
+let lastFix = null;          // most recent fix (any accuracy)
+function startWatch() {
+  if (watchId !== null || !('geolocation' in navigator)) return;
+  watchId = navigator.geolocation.watchPosition(onFix, onFixError, {
+    enableHighAccuracy: true, maximumAge: 0, timeout: 30000,
+  });
+}
+function onFixError(err) {
+  const p = $('#gps-pill');
+  p.className = 'pill bad';
+  p.querySelector('b').textContent = err.code === 1 ? 'GPS denied' : 'No GPS';
+  if (err.code === 1) toast('Location is off. Enable it in Settings → Privacy → Location Services → Safari Websites.', 6000);
+}
+function onFix(pos) {
+  const c = pos.coords;
+  lastFix = { lat: c.latitude, lon: c.longitude, acc: c.accuracy, t: pos.timestamp || Date.now() };
+  const p = $('#gps-pill');
+  p.className = 'pill ' + (c.accuracy <= MAX_ACCURACY_M ? 'ok' : 'warn');
+  p.querySelector('b').textContent = `GPS ±${Math.round(c.accuracy)} m`;
+  if (state.active) accumulate(lastFix);
+}
+
+function accumulate(fix) {
+  const a = state.active;
+  if (fix.acc > MAX_ACCURACY_M) return;
+  if (!a.last) { a.last = fix; save(); return; }
+  const d = haversineM(a.last, fix);
+  const dt = Math.max(1, (fix.t - a.last.t) / 1000);
+  // Ignore jitter while standing still: wait until we've moved past the error radius.
+  if (d < Math.max(10, fix.acc, a.last.acc)) return;
+  if (d / dt > MAX_SPEED_MS) return;
+  if (fix.t - a.last.t > GAP_MS) a.gaps = (a.gaps || 0) + 1;
+  a.distanceM += d;
+  a.last = fix;
+  save();
+  renderLive();
+}
+
+function getFix(timeoutMs = 15000) {
+  // Use a fresh watch fix if we have one, otherwise ask the GPS.
+  if (lastFix && Date.now() - lastFix.t < 20000 && lastFix.acc <= 100) return Promise.resolve(lastFix);
+  return new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(
+      p => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, t: p.timestamp || Date.now() }),
+      e => lastFix ? resolve(lastFix) : reject(e),
+      { enableHighAccuracy: true, maximumAge: 10000, timeout: timeoutMs });
+  });
+}
+
+/* ---------------- Nearest town (reverse geocoding) ---------------- */
+
+async function nearestTown(lat, lon) {
+  const lang = (navigator.language || 'en').split('-')[0];
+  try {
+    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=12&lat=${lat}&lon=${lon}&accept-language=${lang}`);
+    if (r.ok) {
+      const j = await r.json(), a = j.address || {};
+      const town = a.city || a.town || a.village || a.hamlet || a.suburb || a.municipality || a.county;
+      if (town) return town;
+    }
+  } catch {}
+  try {
+    const r = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=${lang}`);
+    if (r.ok) {
+      const j = await r.json();
+      const town = j.city || j.locality || j.principalSubdivision;
+      if (town) return town;
+    }
+  } catch {}
+  return null;
+}
+
+// Fill in any town names that couldn't be looked up (e.g. no signal at the time).
+let resolving = false;
+async function resolvePendingPlaces() {
+  if (resolving || !navigator.onLine) return;
+  resolving = true;
+  try {
+    for (const t of state.trips) {
+      if (!t.startPlace && t.startLat != null) { t.startPlace = await nearestTown(t.startLat, t.startLon); save(); await sleep(1100); }
+      if (!t.endPlace && t.endLat != null) { t.endPlace = await nearestTown(t.endLat, t.endLon); save(); await sleep(1100); }
+    }
+    const a = state.active;
+    if (a && !a.startPlace && a.startLat != null) { a.startPlace = await nearestTown(a.startLat, a.startLon); save(); renderLive(); }
+  } finally { resolving = false; }
+  if (current === 'history') renderHistory();
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+window.addEventListener('online', resolvePendingPlaces);
+
+/* ---------------- Trips ---------------- */
+
+let busy = false;
+async function startTrip(type) {
+  if (state.active || busy) return;
+  busy = true; renderMain();
+  try {
+    startWatch();
+    const fix = await getFix();
+    state.active = {
+      id: uid(), type,
+      startTime: Date.now(),
+      startLat: fix.lat, startLon: fix.lon, startPlace: null,
+      startOdoKm: state.setup.odometerKm,
+      distanceM: 0, gaps: 0,
+      last: fix.acc <= MAX_ACCURACY_M ? fix : null,
+    };
+    save();
+    keepAwake();
+    if (navigator.vibrate) navigator.vibrate(30);
+    const id = state.active.id;
+    nearestTown(fix.lat, fix.lon).then(place => {
+      if (state.active && state.active.id === id && place) { state.active.startPlace = place; save(); renderLive(); }
+    });
+  } catch (e) {
+    toast('Could not get a GPS position. Check that Location is allowed and try again.', 5000);
+  } finally { busy = false; renderMain(); }
+}
+
+async function stopTrip(type) {
+  const a = state.active;
+  if (!a || a.type !== type || busy) return;
+  busy = true; renderMain();
+  let fix;
+  try { fix = await getFix(8000); accumulate(fix); } catch { fix = a.last || { lat: a.startLat, lon: a.startLon }; }
+  const distanceKm = a.distanceM / 1000;
+  const trip = {
+    id: a.id, type: a.type,
+    startTime: a.startTime, endTime: Date.now(),
+    startLat: a.startLat, startLon: a.startLon, startPlace: a.startPlace,
+    endLat: fix.lat, endLon: fix.lon, endPlace: null,
+    distanceKm,
+    startOdoKm: a.startOdoKm, endOdoKm: a.startOdoKm + distanceKm,
+    gaps: a.gaps || 0,
+  };
+  state.trips.unshift(trip);
+  state.setup.odometerKm = trip.endOdoKm;
+  state.active = null;
+  save();
+  busy = false;
+  renderMain();
+  toast(`${cap(type)} trip saved: ${fmtDist(distanceKm)} ${units()}`);
+  trip.endPlace = await nearestTown(fix.lat, fix.lon);
+  if (!trip.startPlace) trip.startPlace = await nearestTown(trip.startLat, trip.startLon);
+  save();
+  renderMain();
+}
+
+/* ---------------- Rendering: main ---------------- */
+
+let tick;
+function renderMain() {
+  $('#odo-value').textContent = state.setup ? fmtOdo(state.setup.odometerKm) : '—';
+  const a = state.active;
+  $$('.trip-card').forEach(card => {
+    const type = card.dataset.type;
+    const isActive = a && a.type === type;
+    card.classList.toggle('active', !!isActive);
+    card.classList.toggle('locked', !!a && !isActive);
+    $('.card-state', card).textContent = isActive ? '● Recording' : (a ? 'Other trip running' : 'Ready');
+    $('.btn-start', card).disabled = !!a || busy;
+    $('.btn-stop', card).disabled = !isActive || busy;
+    $('.big-distance .u', card).textContent = units();
+    const last = state.trips.find(t => t.type === type);
+    $('.idle-line', card).textContent = last
+      ? `Last: ${last.startPlace || '…'} → ${last.endPlace || '…'} · ${fmtDist(last.distanceKm)} ${units()}`
+      : `No ${type} trips yet`;
+  });
+  renderLive();
+  clearInterval(tick);
+  if (a) tick = setInterval(renderLive, 1000);
+}
+function renderLive() {
+  const a = state.active;
+  if (!a || current !== 'main') return;
+  const card = $(`.trip-card[data-type="${a.type}"]`);
+  $('.big-distance .num', card).textContent = fmtDist(a.distanceM / 1000, a.distanceM < 100000 ? 1 : 0);
+  $('.timer', card).textContent = fmtDuration(Date.now() - a.startTime);
+  $('.from', card).textContent = a.startPlace ? `from ${a.startPlace}` : 'finding town…';
+}
+
+/* ---------------- Rendering: history ---------------- */
+
+function filteredTrips() {
+  const type = $('#type-filter input:checked').value;
+  const from = $('#f-from').value, to = $('#f-to').value;
+  return state.trips.filter(t =>
+    (type === 'all' || t.type === type) &&
+    (!from || localDate(t.startTime) >= from) &&
+    (!to || localDate(t.startTime) <= to));
+}
+function renderHistory() {
+  const list = filteredTrips();
+  const sum = ty => list.filter(t => !ty || t.type === ty).reduce((s, t) => s + t.distanceKm, 0);
+  const tot = km => fmtDist(km, kmToUnit(km) < 1000 ? 1 : 0);
+  $('#totals').innerHTML = `
+    <div class="total"><span>Total</span><strong>${tot(sum())}</strong> ${units()}</div>
+    <div class="total biz"><span>Business</span><strong>${tot(sum('business'))}</strong> ${units()}</div>
+    <div class="total pri"><span>Private</span><strong>${tot(sum('private'))}</strong> ${units()}</div>`;
+  $('#trip-empty').hidden = list.length > 0;
+  $('#trip-list').innerHTML = list.map(t => `
+    <li class="trip-item ${t.type}" data-id="${t.id}">
+      <span class="trip-dot"></span>
+      <div class="trip-main">
+        <span class="trip-route">${esc(t.startPlace || '…')} → ${esc(t.endPlace || '…')}</span>
+        <span class="trip-sub">${new Date(t.startTime).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })} · ${localTime(t.startTime)}–${localTime(t.endTime)}</span>
+      </div>
+      <span class="trip-dist">${fmtDist(t.distanceKm)} ${units()}</span>
+    </li>`).join('');
+}
+
+let sheetTrip = null;
+function openSheet(id) {
+  const t = state.trips.find(x => x.id === id);
+  if (!t) return;
+  sheetTrip = t;
+  $('#sheet-body').innerHTML = `
+    <div class="detail-head"><span class="badge ${t.type}">${cap(t.type)}</span><strong>${new Date(t.startTime).toLocaleDateString(undefined, { dateStyle: 'full' })}</strong></div>
+    <dl class="detail-grid">
+      <dt>From</dt><dd>${esc(t.startPlace || 'Unknown')}</dd>
+      <dt>To</dt><dd>${esc(t.endPlace || 'Unknown')}</dd>
+      <dt>Start</dt><dd>${localTime(t.startTime)}</dd>
+      <dt>End</dt><dd>${localTime(t.endTime)}</dd>
+      <dt>Duration</dt><dd>${fmtDuration(t.endTime - t.startTime)}</dd>
+      <dt>Distance</dt><dd>${fmtDist(t.distanceKm)} ${units()}</dd>
+      <dt>Odometer</dt><dd>${fmtOdo(t.startOdoKm)} → ${fmtOdo(t.endOdoKm)}</dd>
+      ${t.gaps ? `<dt>GPS gaps</dt><dd>${t.gaps} (app was in background)</dd>` : ''}
+    </dl>`;
+  $('[data-action="toggle-type"]').textContent = `Make ${t.type === 'business' ? 'private' : 'business'}`;
+  $('#sheet').hidden = false;
+}
+const closeSheet = () => { $('#sheet').hidden = true; sheetTrip = null; };
+
+/* ---------------- CSV export ---------------- */
+
+function buildCsv(trips) {
+  const u = units();
+  const head = ['Type', 'Date', 'Start time', 'End time', 'Duration (min)', 'Start location', 'End location',
+    `Distance (${u})`, `Start odometer (${u})`, `End odometer (${u})`,
+    'Start latitude', 'Start longitude', 'End latitude', 'End longitude', 'Driver', 'Email', 'Notes'];
+  const q = v => { const s = String(v ?? ''); return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const rows = [...trips].sort((a, b) => a.startTime - b.startTime).map(t => [
+    cap(t.type), localDate(t.startTime), localTime(t.startTime), localTime(t.endTime),
+    Math.round((t.endTime - t.startTime) / 60000),
+    t.startPlace || '', t.endPlace || '',
+    fmtDist(t.distanceKm, 2), kmToUnit(t.startOdoKm).toFixed(1), kmToUnit(t.endOdoKm).toFixed(1),
+    t.startLat?.toFixed(5), t.startLon?.toFixed(5), t.endLat?.toFixed(5), t.endLon?.toFixed(5),
+    state.profile.name, state.profile.email,
+    t.gaps ? `${t.gaps} GPS gap(s): straight line used` : '',
+  ]);
+  return '\ufeff' + [head, ...rows].map(r => r.map(q).join(',')).join('\r\n');
+}
+
+async function exportCsv() {
+  const trips = filteredTrips();
+  if (!trips.length) return toast('No trips to export for this filter.');
+  const csv = buildCsv(trips);
+  const name = `trips-${localDate(Date.now())}.csv`;
+  const file = new File([csv], name, { type: 'text/csv' });
+  // iOS share sheet: Save to Files, Mail, AirDrop, Messages…
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: 'Trip log', text: `Trip log for ${state.profile.name}` });
+      return;
+    } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const url = URL.createObjectURL(file);
+  const link = Object.assign(document.createElement('a'), { href: url, download: name });
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+/* ---------------- Onboarding ---------------- */
+
+const perm = { gps: false, wake: null, storage: null };
+function setPerm(id, ok, label) {
+  const el = $('#perm-' + id);
+  el.classList.toggle('ok', ok === true);
+  el.classList.toggle('bad', ok === false);
+  $('.btn-chip', el).textContent = label;
+}
+async function refreshPerms() {
+  if (navigator.permissions) {
+    try {
+      const p = await navigator.permissions.query({ name: 'geolocation' });
+      if (p.state === 'granted') { perm.gps = true; setPerm('gps', true, 'Allowed'); }
+    } catch {}
+  }
+  if (!wakeSupported) { perm.wake = false; setPerm('wake', false, 'Not available'); $('#wake-fallback').hidden = false; }
+  $('#btn-confirm-next').disabled = !perm.gps;
+}
+
+$('#form-register').addEventListener('submit', e => {
+  e.preventDefault();
+  const f = e.target;
+  state.profile = { name: f.name.value.trim(), email: f.email.value.trim() };
+  save(); route();
+});
+
+function setUnitLabels(form) {
+  const u = form.querySelector('input[name=units]:checked').value;
+  $$('.unit-label', form).forEach(el => { el.textContent = u; });
+}
+$$('#form-setup input[name=units], #form-settings input[name=units]').forEach(r =>
+  r.addEventListener('change', e => setUnitLabels(e.target.form)));
+
+$('#form-setup').addEventListener('submit', e => {
+  e.preventDefault();
+  const f = e.target, u = f.querySelector('input[name=units]:checked').value;
+  const val = parseFloat(f.odometer.value) || 0;
+  state.setup = { units: u, odometerKm: u === 'mi' ? val * KM_PER_MI : val };
+  save();
+  startWatch(); keepAwake();
+  route();
+});
+
+function fillSettings() {
+  const f = $('#form-settings');
+  f.name.value = state.profile.name;
+  f.email.value = state.profile.email;
+  f.querySelector(`input[name=units][value=${units()}]`).checked = true;
+  f.odometer.value = kmToUnit(state.setup.odometerKm).toFixed(1);
+  setUnitLabels(f);
+}
+$('#form-settings').addEventListener('submit', e => {
+  e.preventDefault();
+  const f = e.target, u = f.querySelector('input[name=units]:checked').value;
+  const val = parseFloat(f.odometer.value) || 0;
+  state.profile = { name: f.name.value.trim(), email: f.email.value.trim() };
+  state.setup.units = u;
+  state.setup.odometerKm = u === 'mi' ? val * KM_PER_MI : val;
+  save();
+  toast('Saved');
+  show('main');
+});
+
+/* ---------------- Actions ---------------- */
+
+document.addEventListener('click', async e => {
+  const item = e.target.closest('.trip-item');
+  if (item) return openSheet(item.dataset.id);
+  if (e.target.closest('#wake-pill')) return keepAwake();
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  switch (btn.dataset.action) {
+    case 'start': return startTrip(btn.dataset.type);
+    case 'stop': return stopTrip(btn.dataset.type);
+    case 'open-history': return show('history');
+    case 'open-settings': return show('settings');
+    case 'back': return show('main');
+    case 'export': return exportCsv();
+    case 'close-sheet': return closeSheet();
+    case 'toggle-type':
+      if (sheetTrip) { sheetTrip.type = sheetTrip.type === 'business' ? 'private' : 'business'; save(); openSheet(sheetTrip.id); renderHistory(); }
+      return;
+    case 'delete-trip':
+      if (sheetTrip && confirm('Delete this trip? The odometer is not changed.')) {
+        state.trips = state.trips.filter(t => t !== sheetTrip); save(); closeSheet(); renderHistory();
+      }
+      return;
+    case 'reset':
+      if (confirm('Erase your profile and every trip on this phone? Export first if you need them.')) {
+        localStorage.removeItem(STORE_KEY); location.reload();
+      }
+      return;
+    case 'allow-gps':
+      setPerm('gps', null, 'Asking…');
+      navigator.geolocation.getCurrentPosition(
+        () => { perm.gps = true; setPerm('gps', true, 'Allowed'); $('#btn-confirm-next').disabled = false; },
+        err => { perm.gps = false; setPerm('gps', false, err.code === 1 ? 'Denied' : 'Retry');
+          if (err.code === 1) toast('Location was denied. Allow it in Settings → Privacy → Location Services → Safari Websites, then retry.', 6000); },
+        { enableHighAccuracy: true, timeout: 20000 });
+      return;
+    case 'allow-wake': {
+      const ok = await keepAwake();
+      perm.wake = ok;
+      setPerm('wake', ok, ok ? 'Working' : 'Not available');
+      $('#wake-fallback').hidden = ok;
+      return;
+    }
+    case 'allow-storage': {
+      let ok = false;
+      try { ok = navigator.storage && navigator.storage.persist ? await navigator.storage.persist() : false; } catch {}
+      setPerm('storage', ok ? true : null, ok ? 'Allowed' : 'OK');
+      return;
+    }
+    case 'confirm-next':
+      state.permsDone = true; save(); route();
+      return;
+  }
+});
+$$('#type-filter input, #f-from, #f-to').forEach(el => el.addEventListener('change', renderHistory));
+$('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
+
+/* ---------------- Boot ---------------- */
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+setWakePill();
+route();
+if (state.setup) { startWatch(); keepAwake(); resolvePendingPlaces(); }
+if (state.active) toast(`${cap(state.active.type)} trip still recording`);
