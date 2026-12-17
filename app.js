@@ -19,6 +19,9 @@ const defaultState = () => ({
   setup: null,                 // { units: 'km'|'mi', odometerKm }
   trips: [],
   active: null,
+  reportUrl: '',               // Google Apps Script web app address (daily email)
+  deletedIds: [],              // deletions waiting to reach the script
+  lastSync: null,
 });
 
 let state = load();
@@ -201,13 +204,14 @@ async function resolvePendingPlaces() {
   resolving = true;
   try {
     for (const t of state.trips) {
-      if (!t.startPlace && t.startLat != null) { t.startPlace = await nearestTown(t.startLat, t.startLon); save(); await sleep(1100); }
-      if (!t.endPlace && t.endLat != null) { t.endPlace = await nearestTown(t.endLat, t.endLon); save(); await sleep(1100); }
+      if (!t.startPlace && t.startLat != null) { t.startPlace = await nearestTown(t.startLat, t.startLon); if (t.startPlace) touch(t); save(); await sleep(1100); }
+      if (!t.endPlace && t.endLat != null) { t.endPlace = await nearestTown(t.endLat, t.endLon); if (t.endPlace) touch(t); save(); await sleep(1100); }
     }
     const a = state.active;
     if (a && !a.startPlace && a.startLat != null) { a.startPlace = await nearestTown(a.startLat, a.startLon); save(); renderLive(); }
   } finally { resolving = false; }
   if (current === 'history') renderHistory();
+  syncPending();
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 window.addEventListener('online', resolvePendingPlaces);
@@ -256,6 +260,7 @@ async function stopTrip(type) {
     distanceKm,
     startOdoKm: a.startOdoKm, endOdoKm: a.startOdoKm + distanceKm,
     gaps: a.gaps || 0,
+    rev: 1,
   };
   state.trips.unshift(trip);
   state.setup.odometerKm = trip.endOdoKm;
@@ -266,8 +271,10 @@ async function stopTrip(type) {
   toast(`${cap(type)} trip saved: ${fmtDist(distanceKm)} ${units()}`);
   trip.endPlace = await nearestTown(fix.lat, fix.lon);
   if (!trip.startPlace) trip.startPlace = await nearestTown(trip.startLat, trip.startLon);
+  touch(trip);
   save();
   renderMain();
+  syncPending();
 }
 
 /* ---------------- Rendering: main ---------------- */
@@ -349,11 +356,81 @@ function openSheet(id) {
       <dt>Distance</dt><dd>${fmtDist(t.distanceKm)} ${units()}</dd>
       <dt>Odometer</dt><dd>${fmtOdo(t.startOdoKm)} → ${fmtOdo(t.endOdoKm)}</dd>
       ${t.gaps ? `<dt>GPS gaps</dt><dd>${t.gaps} (app was in background)</dd>` : ''}
+      ${state.reportUrl ? `<dt>Daily email</dt><dd>${needsSync(t) ? 'Waiting to sync' : 'Synced'}</dd>` : ''}
     </dl>`;
   $('[data-action="toggle-type"]').textContent = `Make ${t.type === 'business' ? 'private' : 'business'}`;
   $('#sheet').hidden = false;
 }
 const closeSheet = () => { $('#sheet').hidden = true; sheetTrip = null; };
+
+/* ---------------- Daily email: sync trips to Google Apps Script ---------------- */
+
+// A trip needs sending when its revision is newer than the one last sent.
+const touch = t => { t.rev = (t.rev || 0) + 1; };
+const needsSync = t => (t.rev || 0) !== (t.syncedRev || 0) || t.syncedRev === undefined;
+const pendingCount = () => state.reportUrl ? state.trips.filter(needsSync).length + state.deletedIds.length : 0;
+
+function tripPayload(t) {
+  const f5 = v => v == null ? '' : v.toFixed(5);
+  return {
+    id: t.id, type: cap(t.type),
+    date: localDate(t.startTime), startTime: localTime(t.startTime), endTime: localTime(t.endTime),
+    durationMin: Math.round((t.endTime - t.startTime) / 60000),
+    startPlace: t.startPlace || '', endPlace: t.endPlace || '',
+    distance: fmtDist(t.distanceKm, 2), units: units(),
+    startOdometer: kmToUnit(t.startOdoKm).toFixed(1), endOdometer: kmToUnit(t.endOdoKm).toFixed(1),
+    startLat: f5(t.startLat), startLon: f5(t.startLon), endLat: f5(t.endLat), endLon: f5(t.endLon),
+    driver: state.profile.name, email: state.profile.email,
+    notes: t.gaps ? `${t.gaps} GPS gap(s): straight line used` : '',
+  };
+}
+
+async function postToScript(body, url = state.reportUrl) {
+  // text/plain keeps this a "simple" request, which Apps Script accepts cross-origin.
+  const r = await fetch(url, {
+    method: 'POST', redirect: 'follow',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ ...body, email: state.profile.email }),
+  });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error || 'Script error');
+  return j;
+}
+
+let syncing = false;
+async function syncPending() {
+  if (syncing || !state.reportUrl || !navigator.onLine) return;
+  syncing = true;
+  try {
+    while (state.deletedIds.length) {
+      await postToScript({ action: 'delete', id: state.deletedIds[0] });
+      state.deletedIds.shift(); save();
+    }
+    for (const t of state.trips.filter(needsSync)) {
+      const rev = t.rev || 0;
+      await postToScript({ action: 'upsert', trip: tripPayload(t) });
+      t.syncedRev = rev;      // a change made meanwhile bumps rev and is sent next time
+      save();
+    }
+    state.lastSync = Date.now(); save();
+  } catch (e) {
+    // Offline or script unreachable: everything stays queued for the next attempt.
+  } finally {
+    syncing = false;
+    if (current === 'settings') renderSyncStatus();
+  }
+}
+window.addEventListener('online', syncPending);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncPending(); });
+setInterval(syncPending, 60000);
+
+function renderSyncStatus() {
+  const el = $('#sync-status');
+  if (!state.reportUrl) { el.textContent = 'Off. Add your Google script address to turn on the daily email.'; return; }
+  const n = pendingCount();
+  const last = state.lastSync ? new Date(state.lastSync).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : 'never';
+  el.textContent = n ? `${n} change(s) waiting to sync · last sync ${last}` : `On · all trips synced · last sync ${last}`;
+}
 
 /* ---------------- CSV export ---------------- */
 
@@ -444,8 +521,11 @@ function fillSettings() {
   f.email.value = state.profile.email;
   f.querySelector(`input[name=units][value=${units()}]`).checked = true;
   f.odometer.value = kmToUnit(state.setup.odometerKm).toFixed(1);
+  f.reportUrl.value = state.reportUrl || '';
   setUnitLabels(f);
+  renderSyncStatus();
 }
+const validScriptUrl = u => /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec\/?$/.test(u);
 $('#form-settings').addEventListener('submit', e => {
   e.preventDefault();
   const f = e.target, u = f.querySelector('input[name=units]:checked').value;
@@ -453,7 +533,19 @@ $('#form-settings').addEventListener('submit', e => {
   state.profile = { name: f.name.value.trim(), email: f.email.value.trim() };
   state.setup.units = u;
   state.setup.odometerKm = u === 'mi' ? val * KM_PER_MI : val;
+  const url = f.reportUrl.value.trim();
+  if (url && !validScriptUrl(url)) {
+    return toast('That address doesn\'t look right. It should start with https://script.google.com/macros/s/ and end with /exec', 6000);
+  }
+  if (url && !state.reportUrl) {
+    // Turning it on: send today's trips; older trips stay on the phone only.
+    const today = localDate(Date.now());
+    state.trips.forEach(t => { if (localDate(t.startTime) === today) { t.syncedRev = undefined; } else { t.syncedRev = t.rev || 0; } });
+    state.deletedIds = [];
+  }
+  state.reportUrl = url;
   save();
+  syncPending();
   toast('Saved');
   show('main');
 });
@@ -475,11 +567,12 @@ document.addEventListener('click', async e => {
     case 'export': return exportCsv();
     case 'close-sheet': return closeSheet();
     case 'toggle-type':
-      if (sheetTrip) { sheetTrip.type = sheetTrip.type === 'business' ? 'private' : 'business'; save(); openSheet(sheetTrip.id); renderHistory(); }
+      if (sheetTrip) { sheetTrip.type = sheetTrip.type === 'business' ? 'private' : 'business'; touch(sheetTrip); save(); openSheet(sheetTrip.id); renderHistory(); syncPending(); }
       return;
     case 'delete-trip':
       if (sheetTrip && confirm('Delete this trip? The odometer is not changed.')) {
-        state.trips = state.trips.filter(t => t !== sheetTrip); save(); closeSheet(); renderHistory();
+        if (state.reportUrl && sheetTrip.syncedRev !== undefined) state.deletedIds.push(sheetTrip.id);
+        state.trips = state.trips.filter(t => t !== sheetTrip); save(); closeSheet(); renderHistory(); syncPending();
       }
       return;
     case 'reset':
@@ -508,6 +601,15 @@ document.addEventListener('click', async e => {
       setPerm('storage', ok ? true : null, ok ? 'Allowed' : 'OK');
       return;
     }
+    case 'test-report': {
+      const url = $('#form-settings').reportUrl.value.trim();
+      if (!validScriptUrl(url)) return toast('Paste the Web app URL from Google first. It ends with /exec', 5000);
+      btn.disabled = true; btn.textContent = 'Testing…';
+      try { await postToScript({ action: 'ping' }, url); toast('Connected to your Google script. Tap Save to turn it on.', 5000); }
+      catch (e) { toast('Could not reach the script. Check the address and that access is set to "Anyone".', 6000); }
+      finally { btn.disabled = false; btn.textContent = 'Test connection'; }
+      return;
+    }
     case 'confirm-next':
       state.permsDone = true; save(); route();
       return;
@@ -521,5 +623,5 @@ $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeS
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 setWakePill();
 route();
-if (state.setup) { startWatch(); keepAwake(); resolvePendingPlaces(); }
+if (state.setup) { startWatch(); keepAwake(); resolvePendingPlaces(); syncPending(); }
 if (state.active) toast(`${cap(state.active.type)} trip still recording`);

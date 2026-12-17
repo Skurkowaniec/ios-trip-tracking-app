@@ -26,5 +26,28 @@ Live address: https://skurkowaniec.github.io/ios-trip-tracking-app/. You can als
 - Town names come from OpenStreetMap Nominatim, with BigDataCloud as a fallback. Trips recorded without signal get their town names filled in once you're back online.
 - If the odometer reading drifts from the car's, correct it in Settings.
 
+## Daily email report (optional)
+Each night just after midnight (between about 00:00 and 00:30), the previous day's trips are emailed as a CSV attachment to the email address registered in the app. Days without trips send nothing. A free Google Apps Script in your own Google account does this: it keeps your trips in a Google Sheet in your Drive and sends the email from your Gmail.
+
+**Setup (once, on a computer):**
+1. Go to https://script.google.com and click **New project**. Name it `Trip Log`.
+2. Delete the sample code, then paste in all of [`google-apps-script/Code.gs`](google-apps-script/Code.gs). Click **Save**.
+3. Open **Project Settings** (gear icon). Check that **Time zone** is your own time zone.
+4. Back in the **Editor**, choose `setup` in the function drop-down and click **Run**. Approve the permissions Google asks for. If Google says the app isn't verified, click **Advanced → Go to Trip Log**. This is your own script. Setup creates the "Trip Log" sheet and the nightly schedule.
+5. Click **Deploy → New deployment**, choose type **Web app**, and set:
+   - **Execute as:** Me
+   - **Who has access:** Anyone
+   
+   Click **Deploy** and copy the **Web app URL** (it ends in `/exec`).
+6. In the app, open **Settings**, paste the URL into **Google script address**, tap **Test connection**, then **Save**.
+
+**How it behaves:**
+- Each trip is sent to your sheet when you tap Stop. Without a signal, trips wait on the phone and are sent when you're back online.
+- A trip that only reaches the sheet after its day's email has gone out is included in the next night's email.
+- Changing a trip's type or deleting it in the app updates the sheet too.
+- When you first turn it on, only today's trips are sent. Earlier trips stay on the phone, where you can still export them as a CSV.
+- To test the email immediately, run `sendTestReport` in the script editor. It emails every trip in the sheet.
+- If you edit `Code.gs` later, use **Deploy → Manage deployments → Edit → Version: New version** so the app's URL stays the same.
+
 ## Updating
 After changing files, bump `VERSION` in `sw.js` so phones fetch the new version.

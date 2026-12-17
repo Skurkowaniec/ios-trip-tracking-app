@@ -250,6 +250,14 @@
           <em class="unit-label">km</em>
         </div>
       </label>
+      <div class="group-label">Daily email report</div>
+      <p class="hint">Each night just after midnight, the previous day's trips are emailed as a CSV to your email above. Requires a free Google script; see the README for the 5-minute setup.</p>
+      <label class="field">
+        <span>Google script address (Web app URL)</span>
+        <input name="reportUrl" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec">
+      </label>
+      <button class="btn-ghost" type="button" data-action="test-report">Test connection</button>
+      <p class="hint" id="sync-status"></p>
       <button class="btn-primary" type="submit">Save</button>
     </form>
     <div class="danger-zone">

@@ -162,6 +162,8 @@ button:disabled { cursor: default; }
 .back-btn { display: flex; align-items: center; gap: 2px; color: var(--biz-1); font-weight: 600; font-size: 17px; padding: 8px 0; }
 .scroll { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: 16px; }
 .scroll .form { max-width: 520px; margin: 0 auto; }
+.hint { color: var(--muted); font-size: 13px; margin: -4px 0 0; }
+.field input[type=url] { width: 100%; font: inherit; font-size: 15px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 15px 16px; outline: none; }
 .group-label { font-size: 13px; color: var(--muted); margin: 10px 0 -4px; font-weight: 700; }
 
 .filters { display: grid; gap: 10px; margin-bottom: 14px; }
