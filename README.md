@@ -14,6 +14,8 @@ Geolocation only works over HTTPS, so these files must be served from an HTTPS h
 3. Open the `https://<user>.github.io/<repo>/` address on the iPhone.
 
 ## Install on iPhone
+Live address: https://skurkowaniec.github.io/ios-trip-tracking-app/. You can also scan `install-qr.png` with the iPhone camera.
+
 1. Open the address in **Safari**.
 2. Tap **Share → Add to Home Screen**.
 3. Open **Trip Log** from the Home Screen and complete Register → Confirm → Setup.
