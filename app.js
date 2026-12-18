@@ -9,7 +9,8 @@ const STORE_KEY = 'triplog.v1';
 const KM_PER_MI = 1.609344;
 const MAX_ACCURACY_M = 50;     // ignore fixes worse than this
 const MAX_SPEED_MS = 70;       // ~250 km/h, anything faster is a GPS glitch
-const GAP_MS = 60 * 1000;      // no fix for this long = tracking gap
+const GAP_MS = 60 * 1000;      // no fix for this long = tracking gap (e.g. app in background)
+const MIN_ROUTE_GAP_M = 300;   // shorter gaps aren't worth a road-distance lookup
 
 /* ---------------- State ---------------- */
 
@@ -147,21 +148,88 @@ function onFix(pos) {
   if (state.active) accumulate(lastFix);
 }
 
-function accumulate(fix) {
+function accumulate(fix, final = false) {
   const a = state.active;
-  if (fix.acc > MAX_ACCURACY_M) return;
+  // The stopping fix may come straight after waking up, before the GPS has settled.
+  if (fix.acc > (final ? 150 : MAX_ACCURACY_M)) return;
   if (!a.last) { a.last = fix; save(); return; }
   const d = haversineM(a.last, fix);
   const dt = Math.max(1, (fix.t - a.last.t) / 1000);
   // Ignore jitter while standing still: wait until we've moved past the error radius.
   if (d < Math.max(10, fix.acc, a.last.acc)) return;
   if (d / dt > MAX_SPEED_MS) return;
-  if (fix.t - a.last.t > GAP_MS) a.gaps = (a.gaps || 0) + 1;
+  if (fix.t - a.last.t > GAP_MS) {
+    // No GPS while the app was in the background (or no signal). Count the straight
+    // line for now; resolveGaps() swaps in the driving distance when it can.
+    a.gaps = (a.gaps || 0) + 1;
+    (a.gapSegs = a.gapSegs || []).push({
+      from: { lat: a.last.lat, lon: a.last.lon }, to: { lat: fix.lat, lon: fix.lon },
+      straightM: d, roadM: d < MIN_ROUTE_GAP_M ? d : null,
+    });
+    setTimeout(resolveGaps, 0);
+  }
   a.distanceM += d;
   a.last = fix;
   save();
   renderLive();
 }
+
+/* ---------------- Road distance for gaps ---------------- */
+
+async function roadDistanceM(from, to) {
+  const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${from.lon},${from.lat};${to.lon},${to.lat}?overview=false`);
+  if (!r.ok) throw new Error('route ' + r.status);
+  const j = await r.json();
+  if (j.code !== 'Ok' || !j.routes || !j.routes.length) return null;
+  return j.routes[0].distance;
+}
+
+const gapNote = t => {
+  if (!t.gaps) return '';
+  const pending = (t.gapSegs || []).some(g => g.roadM == null);
+  return `${t.gaps} GPS gap(s): ` + (pending ? 'straight line for now, road distance pending' : 'road distance estimated');
+};
+
+let resolvingGaps = false;
+async function resolveGaps() {
+  if (resolvingGaps || !navigator.onLine) return;
+  resolvingGaps = true;
+  let addedKm = 0;
+  try {
+    const owners = [state.active, ...state.trips].filter(o => o && o.gapSegs && o.gapSegs.some(g => g.roadM == null));
+    for (const owner of owners) {
+      for (const seg of owner.gapSegs.filter(g => g.roadM == null)) {
+        let road;
+        try { road = await roadDistanceM(seg.from, seg.to); } catch { return; }   // offline or service down: retry later
+        // Unusable or implausible route: keep the straight line.
+        const ok = road != null && road <= seg.straightM * 3 + 5000;
+        seg.roadM = ok ? Math.max(road, seg.straightM) : seg.straightM;
+        const extraKm = (seg.roadM - seg.straightM) / 1000;
+        // The trip may have been stopped while we waited: credit whichever object holds the gap now.
+        if (state.active && state.active.gapSegs && state.active.gapSegs.includes(seg)) {
+          state.active.distanceM += extraKm * 1000;
+        } else {
+          const t = state.trips.find(x => x.gapSegs && x.gapSegs.includes(seg));
+          if (t) {
+            t.distanceKm += extraKm; t.endOdoKm += extraKm;
+            state.setup.odometerKm += extraKm;
+            touch(t);
+          }
+        }
+        addedKm += extraKm;
+        save();
+        await sleep(1100);   // the public routing server asks for at most 1 request per second
+      }
+    }
+  } finally {
+    resolvingGaps = false;
+    if (addedKm > 0.05) toast(`Added ${fmtDist(addedKm)} ${units()} driven while Trip Log was in the background`, 5000);
+    if (current === 'main') renderMain();
+    if (current === 'history') renderHistory();
+    syncPending();
+  }
+}
+window.addEventListener('online', resolveGaps);
 
 function getFix(timeoutMs = 15000) {
   // Use a fresh watch fix if we have one, otherwise ask the GPS.
@@ -250,7 +318,7 @@ async function stopTrip(type) {
   if (!a || a.type !== type || busy) return;
   busy = true; renderMain();
   let fix;
-  try { fix = await getFix(8000); accumulate(fix); } catch { fix = a.last || { lat: a.startLat, lon: a.startLon }; }
+  try { fix = await getFix(8000); accumulate(fix, true); } catch { fix = a.last || { lat: a.startLat, lon: a.startLon }; }
   const distanceKm = a.distanceM / 1000;
   const trip = {
     id: a.id, type: a.type,
@@ -260,6 +328,7 @@ async function stopTrip(type) {
     distanceKm,
     startOdoKm: a.startOdoKm, endOdoKm: a.startOdoKm + distanceKm,
     gaps: a.gaps || 0,
+    gapSegs: a.gapSegs || [],
     rev: 1,
   };
   state.trips.unshift(trip);
@@ -274,7 +343,7 @@ async function stopTrip(type) {
   touch(trip);
   save();
   renderMain();
-  syncPending();
+  if (trip.gapSegs.some(g => g.roadM == null)) resolveGaps(); else syncPending();
 }
 
 /* ---------------- Rendering: main ---------------- */
@@ -355,7 +424,7 @@ function openSheet(id) {
       <dt>Duration</dt><dd>${fmtDuration(t.endTime - t.startTime)}</dd>
       <dt>Distance</dt><dd>${fmtDist(t.distanceKm)} ${units()}</dd>
       <dt>Odometer</dt><dd>${fmtOdo(t.startOdoKm)} → ${fmtOdo(t.endOdoKm)}</dd>
-      ${t.gaps ? `<dt>GPS gaps</dt><dd>${t.gaps} (app was in background)</dd>` : ''}
+      ${t.gaps ? `<dt>GPS gaps</dt><dd>${t.gaps} · ${(t.gapSegs || []).some(g => g.roadM == null) ? 'road distance pending' : 'road distance added'}</dd>` : ''}
       ${state.reportUrl ? `<dt>Daily email</dt><dd>${needsSync(t) ? 'Waiting to sync' : 'Synced'}</dd>` : ''}
     </dl>`;
   $('[data-action="toggle-type"]').textContent = `Make ${t.type === 'business' ? 'private' : 'business'}`;
@@ -381,7 +450,7 @@ function tripPayload(t) {
     startOdometer: kmToUnit(t.startOdoKm).toFixed(1), endOdometer: kmToUnit(t.endOdoKm).toFixed(1),
     startLat: f5(t.startLat), startLon: f5(t.startLon), endLat: f5(t.endLat), endLon: f5(t.endLon),
     driver: state.profile.name, email: state.profile.email,
-    notes: t.gaps ? `${t.gaps} GPS gap(s): straight line used` : '',
+    notes: gapNote(t),
   };
 }
 
@@ -447,7 +516,7 @@ function buildCsv(trips) {
     fmtDist(t.distanceKm, 2), kmToUnit(t.startOdoKm).toFixed(1), kmToUnit(t.endOdoKm).toFixed(1),
     t.startLat?.toFixed(5), t.startLon?.toFixed(5), t.endLat?.toFixed(5), t.endLon?.toFixed(5),
     state.profile.name, state.profile.email,
-    t.gaps ? `${t.gaps} GPS gap(s): straight line used` : '',
+    gapNote(t),
   ]);
   return '\ufeff' + [head, ...rows].map(r => r.map(q).join(',')).join('\r\n');
 }
@@ -623,5 +692,5 @@ $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeS
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 setWakePill();
 route();
-if (state.setup) { startWatch(); keepAwake(); resolvePendingPlaces(); syncPending(); }
+if (state.setup) { startWatch(); keepAwake(); resolvePendingPlaces(); resolveGaps(); syncPending(); }
 if (state.active) toast(`${cap(state.active.type)} trip still recording`);

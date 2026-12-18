@@ -22,7 +22,10 @@ Live address: https://skurkowaniec.github.io/ios-trip-tracking-app/. You can als
 
 ## Using it
 - Keep the app open on screen while driving, for example in a phone mount. It keeps the screen awake (iOS 18.4 or later in a Home Screen app). On older iOS, set Auto-Lock to Never.
-- If you switch apps during a trip, GPS pauses. On return, the missed stretch is counted as a straight line and the trip notes record a GPS gap.
+- **Using Waze or another app during a trip:** iOS pauses Trip Log while it's in the background, so it records no GPS then. When you open Trip Log again (for example, to tap Stop at your destination), it looks up the driving distance between its last GPS point and where you are now, and adds that to the trip. This assumes you took a normal route. To capture a detour or an extra stop, open Trip Log briefly there so it records a point.
+  - Without signal at that moment, the stretch counts as a straight line for now. It's corrected to the road distance, and the odometer and Google sheet are updated, once you're back online.
+  - Trips with such gaps are noted as "road distance estimated" in the trip details and the CSV.
+  - Road distances come from the free OpenStreetMap routing service (OSRM). Only the two GPS points of each gap are sent to it.
 - Town names come from OpenStreetMap Nominatim, with BigDataCloud as a fallback. Trips recorded without signal get their town names filled in once you're back online.
 - If the odometer reading drifts from the car's, correct it in Settings.
 
